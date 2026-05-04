@@ -6,13 +6,19 @@ from round_robin.lm_client import LMLinkClient, LMLinkError
 
 @pytest.fixture
 def mock_transport():
-    """Yield a callable that returns a fresh client wired to the given handler."""
+    """Yield a callable that returns a fresh client wired to the given handler.
+
+    Retries are disabled by default so error-path tests don't burn the backoff
+    schedule. Tests that exercise retry behavior set ``client._retry_max``
+    explicitly."""
     def _make(handler):
         transport = httpx.MockTransport(handler)
         client = LMLinkClient()
         client._client = httpx.AsyncClient(
             base_url=client.base_url, transport=transport, http2=False,
         )
+        client._retry_max = 0
+        client._retry_base_delay = 0.0
         return client
     return _make
 

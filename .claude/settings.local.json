@@ -5,7 +5,11 @@
       "Bash(.venv/Scripts/python.exe -m pytest tests/test_lm_client.py -v)",
       "Bash(.venv/Scripts/python.exe -m pytest -q)",
       "Bash(.venv/Scripts/python.exe -m pip install structlog)",
-      "Bash(.venv/Scripts/python.exe -m pytest tests/test_resilience.py tests/test_tracing.py -v)"
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_resilience.py tests/test_tracing.py -v)",
+      "Bash(git rm *)",
+      "Bash(git -c core.autocrlf=true commit -q -m \"chore: initial commit \\(round-robin baseline @ 117 tests\\)\")",
+      "Bash(git add *)",
+      "Bash(git -c core.autocrlf=true commit -q -m ' *)"
     ]
   }
 }

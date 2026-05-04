@@ -29,6 +29,7 @@ from .orchestrator import (
 )
 from .sessions import PresetStore, SessionStore
 from .storage import SafeStorage
+from .tracing import TraceMiddleware, configure_structlog, get_trace_id
 from . import user_config
 
 logger = logging.getLogger(__name__)
@@ -133,11 +134,22 @@ class SummarizeBody(BaseModel):
 
 def create_app() -> FastAPI:
     ensure_dirs()
+    configure_structlog()
     hub = WSHub()
     client = LMLinkClient()
     presets = PresetStore()
     sessions = SessionStore()
     monitor = ErrorMonitor()
+
+    # Forward circuit breaker state changes to all WS clients so the dashboard
+    # can render LM Studio's reachability without polling /api/health.
+    def _on_breaker(kind: str, payload: dict[str, Any]) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(hub.broadcast(kind, **payload))
+    client.breaker.add_listener(_on_breaker)
 
     async def _broadcast_error(event: ErrorEvent) -> None:
         # Defensive: a crash here would be re-recorded by the asyncio loop's

@@ -8,6 +8,11 @@ Notes on the two API surfaces this client uses:
   * /api/v0/*   — LM Studio native (richer per-model metadata, including
                   loaded_context_length, capabilities, state). Available since
                   LM Studio 0.3.6.
+
+Resilience: every request that can fail transiently goes through
+:func:`round_robin.resilience.with_retry` (or its streaming variant) and shares
+a single :class:`CircuitBreaker` named ``lm_studio``. Trace IDs propagate
+outbound via :func:`round_robin.tracing.outbound_headers`.
 """
 from __future__ import annotations
 
@@ -24,12 +29,19 @@ from .config import (
     LMS_TIMEOUT_READ,
     LMS_TIMEOUT_WRITE,
 )
+from .resilience import (
+    CircuitBreaker,
+    CircuitOpenError,
+    with_retry,
+    with_stream_retry,
+)
+from .tracing import outbound_headers
 
 logger = logging.getLogger(__name__)
 
 
 class LMLinkError(Exception):
-    """Raised on LM Studio HTTP / parsing failures."""
+    """Raised on LM Studio HTTP / parsing failures (post-retry)."""
 
 
 def _native_base(openai_base: str) -> str:
@@ -59,7 +71,16 @@ def _extract_lms_error(response: httpx.Response) -> str:
 
 
 class LMLinkClient:
-    def __init__(self, base_url: str = LMS_BASE_URL) -> None:
+    def __init__(
+        self,
+        base_url: str = LMS_BASE_URL,
+        *,
+        max_retries: int | None = None,
+        base_delay: float | None = None,
+        max_delay: float | None = None,
+        breaker_threshold: int = 3,
+        breaker_cooldown_secs: float = 30.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self._native_base = _native_base(self.base_url)
         timeout = httpx.Timeout(
@@ -75,24 +96,48 @@ class LMLinkClient:
             limits=limits,
             http2=False,
         )
+        # Circuit breaker shared across all calls. Listeners can subscribe via
+        # ``self._breaker.add_listener`` to receive state-change notifications
+        # (server.py wires this to the WebSocket hub).
+        self._breaker = CircuitBreaker(
+            threshold=breaker_threshold,
+            cooldown_secs=breaker_cooldown_secs,
+            name="lm_studio",
+        )
+        # Per-instance retry overrides — None means "use decorator default".
+        self._retry_max = max_retries
+        self._retry_base_delay = base_delay
+        self._retry_max_delay = max_delay
+
+    @property
+    def breaker(self) -> CircuitBreaker:
+        return self._breaker
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    # ── public methods ─────────────────────────────────────────────────────
+
     async def models(self) -> list[dict[str, Any]]:
         """Return raw model entries from /v1/models. LM Link adds remote ones."""
         try:
-            r = await self._client.get(f"{self.base_url}/models", timeout=10.0)
-            r.raise_for_status()
-            payload = r.json()
+            return await self._models_inner()
+        except CircuitOpenError:
+            raise
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             raise LMLinkError(f"Failed to list models: {exc}") from exc
-        data = payload.get("data") or []
-        return [m for m in data if isinstance(m, dict)]
 
     async def health(self) -> bool:
+        """Cheap probe — never retries, never raises. Returns False if the
+        breaker is open or the request fails."""
+        if self._breaker.is_open:
+            return False
         try:
-            r = await self._client.get(f"{self.base_url}/models", timeout=3.0)
+            r = await self._client.get(
+                f"{self.base_url}/models",
+                timeout=3.0,
+                headers=outbound_headers(),
+            )
             return r.status_code == 200
         except httpx.HTTPError:
             return False
@@ -102,16 +147,13 @@ class LMLinkClient:
 
         Returns None if the native API isn't available (e.g. older LM Studio)
         or the model isn't known. Never raises — callers fall back to defaults.
-
-        Useful keys in the returned dict:
-          state                  : "loaded" | "not-loaded"
-          max_context_length     : architectural cap
-          loaded_context_length  : actual configured window (only present when loaded)
-          capabilities           : ["tool_use", ...]
-          arch, quantization, type, publisher
         """
         try:
-            r = await self._client.get(f"{self._native_base}/models/{model_id}", timeout=5.0)
+            r = await self._client.get(
+                f"{self._native_base}/models/{model_id}",
+                timeout=5.0,
+                headers=outbound_headers(),
+            )
             if r.status_code != 200:
                 return None
             data = r.json()
@@ -122,7 +164,11 @@ class LMLinkClient:
     async def native_models(self) -> list[dict[str, Any]] | None:
         """List all known models with native metadata. None if /api/v0 unavailable."""
         try:
-            r = await self._client.get(f"{self._native_base}/models", timeout=5.0)
+            r = await self._client.get(
+                f"{self._native_base}/models",
+                timeout=5.0,
+                headers=outbound_headers(),
+            )
             if r.status_code != 200:
                 return None
             payload = r.json()
@@ -139,13 +185,7 @@ class LMLinkClient:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> str:
-        """Non-streaming chat. Returns assistant text.
-
-        Reasoning models (e.g. nvidia-nemotron-*-reasoning, deepseek-r1-distill-*)
-        emit their final answer in `message.reasoning_content` rather than
-        `message.content`. We prefer `content` and fall back to `reasoning_content`
-        so callers get a usable string in either case.
-        """
+        """Non-streaming chat. Returns assistant text."""
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -157,17 +197,63 @@ class LMLinkClient:
         if response_format is not None:
             payload["response_format"] = response_format
         try:
-            r = await self._client.post(f"{self.base_url}/chat/completions", json=payload)
+            return await self._chat_inner(payload, model)
+        except CircuitOpenError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            raise LMLinkError(
+                f"chat failed for {model}: HTTP {exc.response.status_code} — "
+                f"{_extract_lms_error(exc.response)}"
+            ) from exc
         except httpx.HTTPError as exc:
             raise LMLinkError(f"chat transport error for {model}: {exc}") from exc
-        if r.status_code != 200:
-            raise LMLinkError(
-                f"chat failed for {model}: HTTP {r.status_code} — {_extract_lms_error(r)}"
-            )
-        try:
-            data = r.json()
         except json.JSONDecodeError as exc:
             raise LMLinkError(f"chat returned non-JSON for {model}: {exc}") from exc
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        model: str,
+        temperature: float = 0.7,
+    ) -> AsyncIterator[str]:
+        """Stream tokens (delta content strings) from /chat/completions SSE."""
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        try:
+            async for token in self._chat_stream_inner(payload):
+                yield token
+        except CircuitOpenError:
+            raise
+        except httpx.HTTPError as exc:
+            raise LMLinkError(f"stream failed for {model}: {exc}") from exc
+
+    # ── retry-wrapped inner methods ────────────────────────────────────────
+
+    @with_retry(op_name="models")
+    async def _models_inner(self) -> list[dict[str, Any]]:
+        r = await self._client.get(
+            f"{self.base_url}/models",
+            timeout=10.0,
+            headers=outbound_headers(),
+        )
+        r.raise_for_status()
+        payload = r.json()
+        data = payload.get("data") or []
+        return [m for m in data if isinstance(m, dict)]
+
+    @with_retry(op_name="chat")
+    async def _chat_inner(self, payload: dict[str, Any], model: str) -> str:
+        r = await self._client.post(
+            f"{self.base_url}/chat/completions",
+            json=payload,
+            headers=outbound_headers(),
+        )
+        r.raise_for_status()
+        data = r.json()
         try:
             choice = data["choices"][0]
             msg = choice.get("message", {}) or {}
@@ -184,43 +270,34 @@ class LMLinkClient:
         except (KeyError, IndexError, TypeError) as exc:
             raise LMLinkError(f"Malformed chat response: {data!r}") from exc
 
-    async def chat_stream(
-        self,
-        messages: list[dict[str, str]],
-        model: str,
-        temperature: float = 0.7,
+    @with_stream_retry(op_name="chat_stream")
+    async def _chat_stream_inner(
+        self, payload: dict[str, Any]
     ) -> AsyncIterator[str]:
-        """Stream tokens (delta content strings) from /chat/completions SSE."""
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        try:
-            async with self._client.stream(
-                "POST", f"{self.base_url}/chat/completions", json=payload
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if not raw or raw == "[DONE]":
-                        if raw == "[DONE]":
-                            break
-                        continue
-                    try:
-                        chunk = json.loads(raw)
-                    except json.JSONDecodeError:
-                        logger.debug("Skipping bad SSE chunk: %r", raw)
-                        continue
-                    try:
-                        delta = chunk["choices"][0].get("delta", {})
-                    except (KeyError, IndexError, TypeError):
-                        continue
-                    token = delta.get("content")
-                    if token:
-                        yield token
-        except httpx.HTTPError as exc:
-            raise LMLinkError(f"stream failed for {model}: {exc}") from exc
+        async with self._client.stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            json=payload,
+            headers=outbound_headers(),
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    if raw == "[DONE]":
+                        break
+                    continue
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    logger.debug("Skipping bad SSE chunk: %r", raw)
+                    continue
+                try:
+                    delta = chunk["choices"][0].get("delta", {})
+                except (KeyError, IndexError, TypeError):
+                    continue
+                token = delta.get("content")
+                if token:
+                    yield token
