@@ -9,16 +9,23 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .charlie.workspace import CharlieWorkspace, SandboxError, get_current as charlie_get_current
 from .config import STATE_FILE, STATIC_DIR, ensure_dirs
 from .health import probe
 from .lm_client import LMLinkClient
 from .monitoring import ErrorEvent, ErrorMonitor, install_asyncio_exception_handler
+from .review import (
+    ReviewError,
+    ReviewEvent,
+    ReviewRequest,
+    ReviewService,
+    _sse_format,
+)
 from .orchestrator import (
     AgentConfig,
     CharlieConfig,
@@ -187,6 +194,7 @@ def create_app() -> FastAPI:
                 monitor.record("system", f"Session save failed: {exc}")
 
     orch = Orchestrator(client, emit)
+    review_service = ReviewService(client)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -199,6 +207,9 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="Round Robin", lifespan=lifespan)
     app.add_middleware(TraceMiddleware)
+    app.state.review_service = review_service
+    app.state.client = client
+    app.state.monitor = monitor
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     # Cache-busting token: rewritten on every server boot so the browser
@@ -414,6 +425,114 @@ def create_app() -> FastAPI:
             status_code=500,
             content={"detail": "Internal server error", "type": type(exc).__name__},
         )
+
+    # ── Review (multi-reviewer SSE) ────────────────────────────────────────
+
+    def _structured_error(
+        status_code: int,
+        *,
+        error_code: str,
+        message: str,
+        suggested_action: str,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "error_code": error_code,
+                "message": message,
+                "suggested_action": suggested_action,
+                "trace_id": get_trace_id(),
+                "stage": "round-robin",
+            },
+            headers={"X-Trace-Id": get_trace_id() or ""},
+        )
+
+    @app.post("/api/review")
+    async def review_endpoint(request: Request) -> Any:
+        # Reach the service via app.state so tests can swap in a stub
+        # without re-creating the entire app graph.
+        svc: ReviewService = request.app.state.review_service
+        # Parse manually so a bad body returns the structured 400 envelope
+        # rather than FastAPI's default Pydantic shape (which a no-coder
+        # dashboard can't render uniformly).
+        try:
+            raw = await request.json()
+        except json.JSONDecodeError as exc:
+            return _structured_error(
+                400,
+                error_code="invalid_json",
+                message=f"Request body is not valid JSON: {exc}",
+                suggested_action="Send a JSON object with 'input' and 'reviewers'.",
+            )
+        try:
+            req = ReviewRequest.model_validate(raw)
+        except ValidationError as exc:
+            first_err = exc.errors()[0] if exc.errors() else {}
+            return _structured_error(
+                400,
+                error_code="invalid_request",
+                message=f"Request body failed validation: {first_err.get('msg', 'unknown')}",
+                suggested_action=(
+                    "Body must include non-empty 'input' and 1-8 'reviewers' "
+                    "with unique ids."
+                ),
+            )
+
+        if svc.saturated:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error_code": "queue_full",
+                    "message": (
+                        f"Round-robin is at capacity ({svc.in_flight}/"
+                        f"{svc.max_in_flight} reviews in flight)."
+                    ),
+                    "suggested_action": "Retry after the Retry-After interval.",
+                    "trace_id": get_trace_id(),
+                    "stage": "round-robin",
+                },
+                headers={"Retry-After": "5", "X-Trace-Id": get_trace_id() or ""},
+            )
+
+        async def _gen():
+            try:
+                async for ev in svc.stream(req):
+                    yield _sse_format(ev)
+            except Exception as exc:  # pragma: no cover — safety net
+                logger.exception("review stream crashed")
+                monitor.record(
+                    "review",
+                    f"unexpected stream failure: {exc}",
+                    error_class=type(exc).__name__,
+                )
+                fail = ReviewEvent(
+                    event="REVIEW_FAILED",
+                    review_id="rev-error",
+                    trace_id=get_trace_id() or "",
+                    status="failed",
+                    elapsed_ms=0,
+                    payload=ReviewError(
+                        error_code="internal_error",
+                        message=f"{type(exc).__name__}: {exc}",
+                        suggested_action="Check server logs and /api/errors.",
+                    ).to_payload(),
+                )
+                yield _sse_format(fail)
+
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "X-Trace-Id": get_trace_id() or "",
+        }
+        return StreamingResponse(
+            _gen(), media_type="text/event-stream", headers=headers,
+        )
+
+    # FastAPI exposes /openapi.json by default; the brief asks for /api/openapi.json
+    # too so the Studio dashboard can keep all round-robin endpoints under /api/*.
+    @app.get("/api/openapi.json")
+    async def api_openapi() -> JSONResponse:
+        return JSONResponse(app.openapi())
 
     # ── Charlie ────────────────────────────────────────────────────────────
 

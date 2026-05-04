@@ -9,7 +9,8 @@
       "Bash(git rm *)",
       "Bash(git -c core.autocrlf=true commit -q -m \"chore: initial commit \\(round-robin baseline @ 117 tests\\)\")",
       "Bash(git add *)",
-      "Bash(git -c core.autocrlf=true commit -q -m ' *)"
+      "Bash(git -c core.autocrlf=true commit -q -m ' *)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_review_service.py -v)"
     ]
   }
 }
