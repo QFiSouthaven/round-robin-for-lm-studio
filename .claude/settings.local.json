@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git -C C:/Users/Falki/round-robin log --oneline -20)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_lm_client.py -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest -q)",
+      "Bash(.venv/Scripts/python.exe -m pip install structlog)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_resilience.py tests/test_tracing.py -v)"
+    ]
+  }
+}
