@@ -32,8 +32,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from .lm_client import LMLinkClient, LMLinkError
+from .metrics import METRICS, circuit_state_value
 from .resilience import CircuitOpenError
 from .tracing import get_trace_id, new_trace_id, use_trace_id
+
+
+DEFAULT_REVIEWER_TOKEN_BUDGET = 4096
+RATE_EMIT_INTERVAL_SECS = 1.0
 
 
 # ── request / response models ──────────────────────────────────────────────
@@ -46,7 +51,9 @@ class ReviewerSpec(BaseModel):
     persona: str = ""
     system_prompt: str | None = None  # overrides default if set
     temperature: float = 0.5
-    max_tokens: int | None = None  # Phase 3 enforces budgets
+    # Hard cutoff on streamed tokens for this reviewer. None means use the
+    # service-wide default (DEFAULT_REVIEWER_TOKEN_BUDGET = 4096).
+    max_tokens: int | None = None
 
 
 class ReviewRequest(BaseModel):
@@ -72,6 +79,8 @@ EventKind = Literal[
     "REVIEW_QUEUED",
     "REVIEW_REVIEWER_STARTED",
     "REVIEW_PROGRESS",
+    "REVIEW_RATE",
+    "REVIEW_TRUNCATED",
     "REVIEW_REVIEWER_DONE",
     "REVIEW_DONE",
     "REVIEW_FAILED",
@@ -262,10 +271,17 @@ class ReviewService:
 
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         trace_id = get_trace_id() or new_trace_id()
+        METRICS.reviews_started.inc()
+        # Reflect the current breaker state in metrics for /api/metrics scrapers.
+        try:
+            METRICS.circuit_state.set(circuit_state_value(self.client.breaker.state))
+        except AttributeError:
+            pass
         # Bind so any outbound LM Studio call from this generator stamps the
         # same trace_id.
         with use_trace_id(trace_id):
             async with self._scope():
+                METRICS.reviews_in_flight.set(self._in_flight)
                 cache_entry = (
                     self.cache.reserve(req.idempotency_key)
                     if req.idempotency_key else None
@@ -275,13 +291,13 @@ class ReviewService:
                 def _ms() -> int:
                     return int((self._clock() - started_at) * 1000)
 
-                def _emit(
+                def make_event(
                     kind: EventKind, *, status: str,
                     reviewer_id: str | None = None,
                     token_count_so_far: int | None = None,
                     payload: dict[str, Any] | None = None,
                 ) -> ReviewEvent:
-                    ev = ReviewEvent(
+                    return ReviewEvent(
                         event=kind,
                         review_id=review_id,
                         trace_id=trace_id,
@@ -291,9 +307,12 @@ class ReviewService:
                         token_count_so_far=token_count_so_far,
                         payload=payload or {},
                     )
+
+                def _emit(*args: Any, **kwargs: Any) -> ReviewEvent:
+                    ev = make_event(*args, **kwargs)
                     if cache_entry is not None:
                         cache_entry.events.append(ev)
-                        cache_entry.final_status = status
+                        cache_entry.final_status = ev.status
                     return ev
 
                 yield _emit(
@@ -310,11 +329,48 @@ class ReviewService:
                 queue: asyncio.Queue[ReviewEvent | None] = asyncio.Queue()
                 sem = asyncio.Semaphore(self.per_request_concurrency)
                 results: dict[str, dict[str, Any]] = {}
+                # Per-reviewer streaming state for the rate emitter.
+                rate_state: dict[str, dict[str, Any]] = {
+                    r.id: {"tokens": 0, "started": None, "finished": False}
+                    for r in req.reviewers
+                }
+                stop_rate = asyncio.Event()
+
+                async def _rate_loop() -> None:
+                    """Emit a REVIEW_RATE event every RATE_EMIT_INTERVAL_SECS for
+                    each currently-streaming reviewer."""
+                    while not stop_rate.is_set():
+                        try:
+                            await asyncio.wait_for(
+                                stop_rate.wait(), timeout=RATE_EMIT_INTERVAL_SECS,
+                            )
+                            return
+                        except asyncio.TimeoutError:
+                            pass
+                        for rid, st in rate_state.items():
+                            if st["finished"] or st["started"] is None:
+                                continue
+                            elapsed = self._clock() - st["started"]
+                            if elapsed <= 0:
+                                continue
+                            rate = st["tokens"] / elapsed
+                            await queue.put(make_event(
+                                "REVIEW_RATE",
+                                status="in_progress",
+                                reviewer_id=rid,
+                                token_count_so_far=st["tokens"],
+                                payload={
+                                    "tokens_per_second": round(rate, 3),
+                                    "elapsed_secs": round(elapsed, 3),
+                                },
+                            ))
 
                 async def _run_reviewer(spec: ReviewerSpec) -> None:
                     async with sem:
                         await self._run_one(
                             spec, req, queue, results,
+                            make_event=make_event,
+                            rate_state=rate_state,
                             review_id=review_id, trace_id=trace_id,
                             started_at=started_at,
                         )
@@ -323,11 +379,17 @@ class ReviewService:
                     asyncio.create_task(_run_reviewer(r), name=f"reviewer-{r.id}")
                     for r in req.reviewers
                 ]
+                rate_task = asyncio.create_task(_rate_loop(), name="rate-emitter")
 
                 async def _await_all() -> None:
                     try:
                         await asyncio.gather(*tasks, return_exceptions=True)
                     finally:
+                        stop_rate.set()
+                        try:
+                            await rate_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
                         await queue.put(None)  # sentinel
 
                 drain_task = asyncio.create_task(_await_all(), name="reviewer-drain")
@@ -337,27 +399,33 @@ class ReviewService:
                         item = await queue.get()
                         if item is None:
                             break
-                        # Re-stamp elapsed_ms / cache-store via _emit-style
-                        # bookkeeping — but events from workers are already
-                        # ReviewEvent. We DO need to record into the cache.
                         if cache_entry is not None:
                             cache_entry.events.append(item)
                             cache_entry.final_status = item.status
                         yield item
                 finally:
+                    stop_rate.set()
                     if not drain_task.done():
                         drain_task.cancel()
+                    if not rate_task.done():
+                        rate_task.cancel()
                     for t in tasks:
                         if not t.done():
                             t.cancel()
+                METRICS.reviews_in_flight.set(max(0, self._in_flight - 1))
 
-                # Determine overall verdict status.
-                completed = [
-                    r for r in results.values() if r["status"] == "completed"
+                # Determine overall verdict status. Truncated reviewers count
+                # as "produced output" — they're partial, not failed.
+                produced = [
+                    r for r in results.values()
+                    if r["status"] in ("completed", "truncated")
                 ]
-                num_done = len(completed)
+                num_done = len(produced)
                 num_total = len(req.reviewers)
-                if num_done == num_total and num_total > 0:
+                num_completed_strict = sum(
+                    1 for r in results.values() if r["status"] == "completed"
+                )
+                if num_completed_strict == num_total and num_total > 0:
                     overall_status = "completed"
                 elif num_done > 0:
                     overall_status = "partial"
@@ -392,6 +460,17 @@ class ReviewService:
                     "num_completed": num_done,
                     "num_failed": num_total - num_done,
                 }
+                # Latency observation (regardless of outcome).
+                METRICS.review_latency.observe(self._clock() - started_at)
+
+                # Aggregate per-reviewer truncation flag.
+                any_truncated = any(
+                    r.get("status") == "truncated"
+                    for r in results.values()
+                )
+                if any_truncated:
+                    METRICS.reviews_truncated.inc()
+
                 if overall_status == "failed":
                     err = ReviewError(
                         error_code="all_reviewers_failed",
@@ -402,6 +481,8 @@ class ReviewService:
                         ),
                     )
                     final_payload.update(err.to_payload())
+                    final_payload["any_truncated"] = any_truncated
+                    METRICS.reviews_failed.inc()
                     final_event = _emit(
                         "REVIEW_FAILED",
                         status="failed",
@@ -409,6 +490,11 @@ class ReviewService:
                         payload=final_payload,
                     )
                 else:
+                    final_payload["any_truncated"] = any_truncated
+                    if overall_status == "completed":
+                        METRICS.reviews_completed.inc()
+                    elif overall_status == "partial":
+                        METRICS.reviews_partial.inc()
                     final_event = _emit(
                         "REVIEW_DONE",
                         status=overall_status,
@@ -426,33 +512,29 @@ class ReviewService:
         queue: asyncio.Queue,
         results: dict[str, dict[str, Any]],
         *,
+        make_event: Any,
+        rate_state: dict[str, dict[str, Any]],
         review_id: str,
         trace_id: str,
         started_at: float,
     ) -> None:
-        def _ms() -> int:
-            return int((self._clock() - started_at) * 1000)
+        budget = spec.max_tokens or DEFAULT_REVIEWER_TOKEN_BUDGET
 
         def _ev(kind: EventKind, *, status: str,
                 token_count_so_far: int | None = None,
                 payload: dict[str, Any] | None = None) -> ReviewEvent:
-            return ReviewEvent(
-                event=kind,
-                review_id=review_id,
-                trace_id=trace_id,
-                status=status,
-                elapsed_ms=_ms(),
-                reviewer_id=spec.id,
-                token_count_so_far=token_count_so_far,
-                payload=payload or {},
+            return make_event(
+                kind, status=status, reviewer_id=spec.id,
+                token_count_so_far=token_count_so_far, payload=payload,
             )
 
         await queue.put(_ev(
             "REVIEW_REVIEWER_STARTED",
             status="in_progress",
             token_count_so_far=0,
-            payload={"model": spec.model},
+            payload={"model": spec.model, "token_budget": budget},
         ))
+        rate_state[spec.id]["started"] = self._clock()
 
         system_prompt = spec.system_prompt or DEFAULT_REVIEWER_SYSTEM_PROMPT
         if spec.persona:
@@ -466,10 +548,15 @@ class ReviewService:
         ]
 
         collected: list[str] = []
+        truncated_flag: list[bool] = [False]
         reviewer_started = self._clock()
         try:
             await asyncio.wait_for(
-                self._stream_reviewer(spec, messages, queue, _ev, collected),
+                self._stream_reviewer(
+                    spec, messages, queue, _ev, collected,
+                    budget=budget, rate_state=rate_state[spec.id],
+                    truncated_flag=truncated_flag,
+                ),
                 timeout=req.timeout_seconds,
             )
         except asyncio.TimeoutError:
@@ -483,6 +570,7 @@ class ReviewService:
                 "elapsed_ms": elapsed,
                 "error": f"Per-reviewer timeout exceeded ({req.timeout_seconds}s).",
             }
+            rate_state[spec.id]["finished"] = True
             await queue.put(_ev(
                 "REVIEW_REVIEWER_DONE",
                 status="timeout",
@@ -508,6 +596,7 @@ class ReviewService:
                 "elapsed_ms": elapsed,
                 "error": str(exc),
             }
+            rate_state[spec.id]["finished"] = True
             await queue.put(_ev(
                 "REVIEW_REVIEWER_DONE",
                 status="circuit_open",
@@ -534,6 +623,7 @@ class ReviewService:
                 "elapsed_ms": elapsed,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+            rate_state[spec.id]["finished"] = True
             await queue.put(_ev(
                 "REVIEW_REVIEWER_DONE",
                 status="failed",
@@ -553,24 +643,50 @@ class ReviewService:
         content = "".join(collected)
         tokens_count = len(collected)
         elapsed = int((self._clock() - reviewer_started) * 1000)
-        results[spec.id] = {
-            "reviewer_id": spec.id,
-            "status": "completed",
-            "content": content,
-            "tokens": tokens_count,
-            "elapsed_ms": elapsed,
-            "error": None,
-        }
-        await queue.put(_ev(
-            "REVIEW_REVIEWER_DONE",
-            status="completed",
-            token_count_so_far=tokens_count,
-            payload={
+        rate_state[spec.id]["finished"] = True
+        if truncated_flag[0]:
+            results[spec.id] = {
+                "reviewer_id": spec.id,
+                "status": "truncated",
                 "content": content,
+                "tokens": tokens_count,
                 "elapsed_ms": elapsed,
-                "token_count": tokens_count,
-            },
-        ))
+                "error": None,
+            }
+            await queue.put(_ev(
+                "REVIEW_REVIEWER_DONE",
+                status="truncated",
+                token_count_so_far=tokens_count,
+                payload={
+                    "content": content,
+                    "elapsed_ms": elapsed,
+                    "token_count": tokens_count,
+                    "token_budget": budget,
+                    "message": (
+                        f"Reviewer hit its {budget}-token budget; output is "
+                        "partial."
+                    ),
+                },
+            ))
+        else:
+            results[spec.id] = {
+                "reviewer_id": spec.id,
+                "status": "completed",
+                "content": content,
+                "tokens": tokens_count,
+                "elapsed_ms": elapsed,
+                "error": None,
+            }
+            await queue.put(_ev(
+                "REVIEW_REVIEWER_DONE",
+                status="completed",
+                token_count_so_far=tokens_count,
+                payload={
+                    "content": content,
+                    "elapsed_ms": elapsed,
+                    "token_count": tokens_count,
+                },
+            ))
 
     async def _stream_reviewer(
         self,
@@ -579,8 +695,15 @@ class ReviewService:
         queue: asyncio.Queue,
         ev_factory: Any,
         collected: list[str],
+        *,
+        budget: int,
+        rate_state: dict[str, Any],
+        truncated_flag: list[bool],
     ) -> None:
         """Forward streaming tokens from lm_client to the per-reviewer queue.
+
+        Enforces ``budget`` as a hard cap — once reached, emits a single
+        REVIEW_TRUNCATED event, sets ``truncated_flag[0]=True``, and stops.
 
         ``collected`` is mutated in place so the caller (``_run_one``) can read
         partial content even after ``asyncio.wait_for`` raises TimeoutError."""
@@ -588,12 +711,29 @@ class ReviewService:
             messages, model=spec.model, temperature=spec.temperature,
         ):
             collected.append(token)
+            rate_state["tokens"] += 1
+            METRICS.tokens_streamed.inc(1)
             await queue.put(ev_factory(
                 "REVIEW_PROGRESS",
                 status="in_progress",
                 token_count_so_far=len(collected),
                 payload={"token": token},
             ))
+            if len(collected) >= budget:
+                truncated_flag[0] = True
+                await queue.put(ev_factory(
+                    "REVIEW_TRUNCATED",
+                    status="truncated",
+                    token_count_so_far=len(collected),
+                    payload={
+                        "token_budget": budget,
+                        "message": (
+                            f"Reviewer reached its {budget}-token budget. "
+                            "Stream cut short; verdict will be marked partial."
+                        ),
+                    },
+                ))
+                break
 
     # ── concurrency scoping ───────────────────────────────────────────
 

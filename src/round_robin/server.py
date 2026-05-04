@@ -19,6 +19,8 @@ from .config import STATE_FILE, STATIC_DIR, ensure_dirs
 from .health import probe
 from .lm_client import LMLinkClient
 from .monitoring import ErrorEvent, ErrorMonitor, install_asyncio_exception_handler
+from .metrics import METRICS, circuit_state_value, render_prometheus, snapshot
+from .resilience import get_session_stats
 from .review import (
     ReviewError,
     ReviewEvent,
@@ -533,6 +535,54 @@ def create_app() -> FastAPI:
     @app.get("/api/openapi.json")
     async def api_openapi() -> JSONResponse:
         return JSONResponse(app.openapi())
+
+    # ── Metrics & events ───────────────────────────────────────────────────
+
+    def _refresh_metrics_from_state() -> None:
+        """Sync gauges + resilience counters from authoritative sources."""
+        svc: ReviewService = app.state.review_service
+        METRICS.reviews_in_flight.set(svc.in_flight)
+        METRICS.queue_depth.set(svc.queue_depth)
+        cli = app.state.client
+        if hasattr(cli, "breaker"):
+            METRICS.circuit_state.set(circuit_state_value(cli.breaker.state))
+        stats = get_session_stats()
+        METRICS.retries_total._value = float(stats["retries"])
+        METRICS.failures_total._value = float(stats["failures"])
+        METRICS.recoveries_total._value = float(stats["recoveries"])
+
+    @app.get("/api/metrics")
+    async def metrics_endpoint() -> PlainTextResponse:
+        _refresh_metrics_from_state()
+        return PlainTextResponse(
+            render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+        )
+
+    @app.get("/api/events")
+    async def events_endpoint(request: Request) -> StreamingResponse:
+        """Server-Sent Events stream of metric snapshots, one per second.
+
+        The dashboard subscribes once and renders without polling. Disconnects
+        are detected via ``request.is_disconnected`` and break the loop."""
+        async def _gen():
+            while True:
+                if await request.is_disconnected():
+                    return
+                _refresh_metrics_from_state()
+                snap = snapshot(extras={"trace_id": get_trace_id()})
+                yield f"data: {json.dumps(snap, default=str)}\n\n"
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+                "X-Trace-Id": get_trace_id() or "",
+            },
+        )
 
     # ── Charlie ────────────────────────────────────────────────────────────
 

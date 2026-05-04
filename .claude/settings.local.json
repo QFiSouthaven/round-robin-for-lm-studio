@@ -10,7 +10,13 @@
       "Bash(git -c core.autocrlf=true commit -q -m \"chore: initial commit \\(round-robin baseline @ 117 tests\\)\")",
       "Bash(git add *)",
       "Bash(git -c core.autocrlf=true commit -q -m ' *)",
-      "Bash(.venv/Scripts/python.exe -m pytest tests/test_review_service.py -v)"
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_review_service.py -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_review_service.py tests/test_review_endpoint.py -q)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py -v --timeout=30)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py -v --no-header)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py::test_metrics_counter_inc_and_render -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py::test_events_endpoint_emits_first_snapshot_quickly -v)"
     ]
   }
 }
