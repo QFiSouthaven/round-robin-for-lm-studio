@@ -16,7 +16,8 @@
       "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py -v)",
       "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py -v --no-header)",
       "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py::test_metrics_counter_inc_and_render -v)",
-      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py::test_events_endpoint_emits_first_snapshot_quickly -v)"
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_metrics_and_streaming.py::test_events_endpoint_emits_first_snapshot_quickly -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_phase4_health_and_degradation.py -v)"
     ]
   }
 }

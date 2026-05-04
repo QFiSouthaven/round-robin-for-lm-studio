@@ -39,6 +39,98 @@ from .tracing import get_trace_id, new_trace_id, use_trace_id
 
 DEFAULT_REVIEWER_TOKEN_BUDGET = 4096
 RATE_EMIT_INTERVAL_SECS = 1.0
+REVIEWER_UNHEALTHY_THRESHOLD = 3      # consecutive failures → mark unhealthy
+REVIEWER_HEALTH_REGISTRY_CAP = 200    # bound memory growth from arbitrary IDs
+DEGRADED_POLL_INTERVAL_SECS = 0.25    # how often to recheck circuit while degraded
+
+
+@dataclass
+class ReviewerHealth:
+    """Per-reviewer rolling health record.
+
+    Held in :class:`ReviewerHealthRegistry`. Records the most recent run's
+    outcome, a rolling failure streak, and timestamps for the dashboard."""
+    id: str
+    healthy: bool = True
+    failure_streak: int = 0
+    last_success_at: float | None = None
+    last_failure_at: float | None = None
+    last_status: str = "unknown"
+    last_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "healthy": self.healthy,
+            "failure_streak": self.failure_streak,
+            "last_success_at": self.last_success_at,
+            "last_failure_at": self.last_failure_at,
+            "last_status": self.last_status,
+            "last_error": self.last_error,
+        }
+
+
+class ReviewerHealthRegistry:
+    """Bounded LRU-ish registry of reviewer health records.
+
+    A reviewer is unhealthy after ``REVIEWER_UNHEALTHY_THRESHOLD`` consecutive
+    non-success outcomes. The first success resets the streak and re-marks
+    healthy. The registry is capped at ``REVIEWER_HEALTH_REGISTRY_CAP`` to
+    prevent unbounded growth from clients that submit unique IDs per request.
+    """
+
+    SUCCESS_STATUSES = frozenset({"completed", "truncated"})
+
+    def __init__(
+        self,
+        *,
+        threshold: int = REVIEWER_UNHEALTHY_THRESHOLD,
+        cap: int = REVIEWER_HEALTH_REGISTRY_CAP,
+        clock: Any = None,
+    ) -> None:
+        self.threshold = threshold
+        self.cap = cap
+        self._clock = clock or time.time
+        self._records: dict[str, ReviewerHealth] = {}
+
+    def record(self, reviewer_id: str, *, status: str, error: str | None = None) -> ReviewerHealth:
+        rec = self._records.get(reviewer_id) or ReviewerHealth(id=reviewer_id)
+        rec.last_status = status
+        rec.last_error = error
+        if status in self.SUCCESS_STATUSES:
+            rec.failure_streak = 0
+            rec.healthy = True
+            rec.last_success_at = self._clock()
+        else:
+            rec.failure_streak += 1
+            rec.last_failure_at = self._clock()
+            if rec.failure_streak >= self.threshold:
+                rec.healthy = False
+        self._records[reviewer_id] = rec
+        # Cap eviction (FIFO, oldest first) — only triggers under abuse.
+        if len(self._records) > self.cap:
+            for _ in range(len(self._records) - self.cap):
+                self._records.pop(next(iter(self._records)), None)
+        return rec
+
+    def is_healthy(self, reviewer_id: str) -> bool:
+        rec = self._records.get(reviewer_id)
+        return rec.healthy if rec is not None else True
+
+    def get(self, reviewer_id: str) -> ReviewerHealth | None:
+        return self._records.get(reviewer_id)
+
+    def all(self) -> list[ReviewerHealth]:
+        return list(self._records.values())
+
+    def reset(self, reviewer_id: str) -> None:
+        self._records.pop(reviewer_id, None)
+
+    def clear(self) -> None:
+        self._records.clear()
+
+    def __len__(self) -> int:
+        return len(self._records)
 
 
 # ── request / response models ──────────────────────────────────────────────
@@ -212,6 +304,7 @@ class ReviewService:
         per_request_concurrency: int = 4,
         cache_ttl_seconds: float = 3600.0,
         clock: Any = None,
+        health_registry: "ReviewerHealthRegistry | None" = None,
     ) -> None:
         self.client = client
         self.max_in_flight = max_in_flight
@@ -220,10 +313,11 @@ class ReviewService:
         self._in_flight = 0
         self._lock = asyncio.Lock()
         self._clock = clock or time.monotonic
-        # Queue depth never exceeds in_flight in this in-memory design — kept
-        # as a separate counter so /api/health can distinguish "running" from
-        # "waiting on LM Studio recovery" once Phase 4 wires queueing in.
+        # Queue depth tracks reviews waiting on LM Studio to recover (circuit
+        # half-open / closed) — distinct from in_flight which counts running
+        # reviews.
         self._queue_depth = 0
+        self.health_registry = health_registry or ReviewerHealthRegistry()
 
     # ── admission ──────────────────────────────────────────────────────
 
@@ -246,7 +340,19 @@ class ReviewService:
             "queue_depth": self._queue_depth,
             "saturated": self.saturated,
             "idempotency_cache_size": len(self.cache),
+            "reviewers": [r.to_dict() for r in self.health_registry.all()],
         }
+
+    async def _wait_for_circuit_close(self, max_wait_secs: float) -> bool:
+        """Poll until the circuit is closed/half_open or we hit the deadline.
+
+        Returns True if the circuit recovered, False on timeout."""
+        deadline = self._clock() + max_wait_secs
+        while self._clock() < deadline:
+            if not self.client.breaker.is_open:
+                return True
+            await asyncio.sleep(DEGRADED_POLL_INTERVAL_SECS)
+        return not self.client.breaker.is_open
 
     # ── streaming ─────────────────────────────────────────────────────
 
@@ -315,26 +421,110 @@ class ReviewService:
                         cache_entry.final_status = ev.status
                     return ev
 
-                yield _emit(
-                    "REVIEW_QUEUED",
-                    status="queued",
-                    payload={
-                        "num_reviewers": len(req.reviewers),
-                        "timeout_seconds": req.timeout_seconds,
-                        "message": f"Queued review across {len(req.reviewers)} reviewer(s).",
-                    },
-                )
+                # Degradation gate: if LM Studio's circuit is open we
+                # accept-and-queue rather than fail. We surface this via
+                # REVIEW_QUEUED.payload.degraded so the dashboard can render
+                # a yellow "waiting" state. We honor the request's own
+                # timeout_seconds as the wait budget — beyond that, we
+                # short-circuit with a structured REVIEW_FAILED.
+                degraded = self.client.breaker.is_open
+                if degraded:
+                    async with self._lock:
+                        self._queue_depth += 1
+                    METRICS.queue_depth.set(self._queue_depth)
+                    yield _emit(
+                        "REVIEW_QUEUED",
+                        status="queued",
+                        payload={
+                            "num_reviewers": len(req.reviewers),
+                            "timeout_seconds": req.timeout_seconds,
+                            "degraded": True,
+                            "wait_reason": "lm_studio_unavailable",
+                            "message": (
+                                "LM Studio is currently unreachable. Holding "
+                                "the request until the circuit breaker recovers."
+                            ),
+                        },
+                    )
+                    recovered = await self._wait_for_circuit_close(req.timeout_seconds)
+                    async with self._lock:
+                        self._queue_depth = max(0, self._queue_depth - 1)
+                    METRICS.queue_depth.set(self._queue_depth)
+                    if not recovered:
+                        err = ReviewError(
+                            error_code="lm_studio_down",
+                            message=(
+                                "LM Studio remained unavailable past the "
+                                f"{req.timeout_seconds:.0f}s wait window. "
+                                "No reviewers were dispatched."
+                            ),
+                            suggested_action=(
+                                "Confirm LM Studio is running at "
+                                "http://localhost:1234, the requested model is "
+                                "loaded, and LM Link is enabled if you intended "
+                                "a remote model."
+                            ),
+                        )
+                        METRICS.reviews_failed.inc()
+                        yield _emit(
+                            "REVIEW_FAILED",
+                            status="failed",
+                            payload={
+                                **err.to_payload(),
+                                "degraded": True,
+                                "wait_reason": "lm_studio_unavailable",
+                            },
+                        )
+                        return
+                else:
+                    yield _emit(
+                        "REVIEW_QUEUED",
+                        status="queued",
+                        payload={
+                            "num_reviewers": len(req.reviewers),
+                            "timeout_seconds": req.timeout_seconds,
+                            "degraded": False,
+                            "message": (
+                                f"Queued review across {len(req.reviewers)} reviewer(s)."
+                            ),
+                        },
+                    )
 
-                # Per-reviewer queues funnel events back to this generator.
+                # Per-reviewer state allocated up-front so the unhealthy-skip
+                # branch and the dispatch branch share storage.
                 queue: asyncio.Queue[ReviewEvent | None] = asyncio.Queue()
                 sem = asyncio.Semaphore(self.per_request_concurrency)
                 results: dict[str, dict[str, Any]] = {}
-                # Per-reviewer streaming state for the rate emitter.
                 rate_state: dict[str, dict[str, Any]] = {
                     r.id: {"tokens": 0, "started": None, "finished": False}
                     for r in req.reviewers
                 }
                 stop_rate = asyncio.Event()
+
+                # Skip reviewers we've already marked unhealthy in recent runs;
+                # surface their state in the verdict so the dashboard can
+                # encourage the user to swap models without burning more
+                # round-trips on a known-bad one.
+                healthy_reviewers: list[ReviewerSpec] = []
+                skipped_unhealthy: list[ReviewerSpec] = []
+                for r in req.reviewers:
+                    if self.health_registry.is_healthy(r.id):
+                        healthy_reviewers.append(r)
+                    else:
+                        skipped_unhealthy.append(r)
+                        rec = self.health_registry.get(r.id)
+                        results[r.id] = {
+                            "reviewer_id": r.id,
+                            "status": "skipped_unhealthy",
+                            "content": "",
+                            "tokens": 0,
+                            "elapsed_ms": 0,
+                            "error": (
+                                rec.last_error if rec is not None else
+                                "Reviewer marked unhealthy in a prior run."
+                            ),
+                        }
+                        rate_state[r.id]["finished"] = True
 
                 async def _rate_loop() -> None:
                     """Emit a REVIEW_RATE event every RATE_EMIT_INTERVAL_SECS for
@@ -377,7 +567,7 @@ class ReviewService:
 
                 tasks = [
                     asyncio.create_task(_run_reviewer(r), name=f"reviewer-{r.id}")
-                    for r in req.reviewers
+                    for r in healthy_reviewers
                 ]
                 rate_task = asyncio.create_task(_rate_loop(), name="rate-emitter")
 
@@ -413,6 +603,20 @@ class ReviewService:
                         if not t.done():
                             t.cancel()
                 METRICS.reviews_in_flight.set(max(0, self._in_flight - 1))
+
+                # Update reviewer health registry for everyone we actually
+                # dispatched. Skipped-unhealthy reviewers keep their old state
+                # — they'll auto-recover when the user resets them or sends a
+                # fresh idempotency_key.
+                for r in healthy_reviewers:
+                    res = results.get(r.id)
+                    if res is None:
+                        continue
+                    self.health_registry.record(
+                        r.id,
+                        status=res["status"],
+                        error=res.get("error"),
+                    )
 
                 # Determine overall verdict status. Truncated reviewers count
                 # as "produced output" — they're partial, not failed.

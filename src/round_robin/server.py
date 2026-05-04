@@ -229,8 +229,101 @@ def create_app() -> FastAPI:
     # ── Health & models ────────────────────────────────────────────────────
 
     @app.get("/api/health")
-    async def get_health() -> JSONResponse:
-        return JSONResponse(await probe(client))
+    async def get_health(request: Request) -> JSONResponse:
+        """Rich health envelope.
+
+        Status semantics (used by the no-coder dashboard's pill colors):
+          * ``ok``       — LM Studio reachable, circuit closed, no unhealthy reviewers
+          * ``degraded`` — at least one of: circuit half_open/open, an unhealthy
+                           reviewer in the registry, or LM Studio temporarily
+                           unreachable but not yet ruled "down"
+          * ``down``     — LM Studio unreachable AND every tracked reviewer is
+                           unhealthy
+        """
+        cli = request.app.state.client
+        svc: ReviewService = request.app.state.review_service
+        # ``probe`` is the existing reachability + models survey; we layer
+        # additional context on top rather than replace it.
+        try:
+            base = await probe(cli)
+        except Exception as exc:  # never let /api/health 500
+            base = {
+                "reachable": False, "models": [], "link": None,
+                "local_device": None, "error": f"{type(exc).__name__}: {exc}",
+            }
+        svc_snap = svc.snapshot()
+        reviewers = svc_snap["reviewers"]
+
+        breaker_state = "closed"
+        breaker_snapshot: dict[str, Any] = {}
+        if hasattr(cli, "breaker"):
+            breaker_state = cli.breaker.state
+            breaker_snapshot = cli.breaker.snapshot()
+
+        any_unhealthy = any(not r["healthy"] for r in reviewers)
+        all_unhealthy = bool(reviewers) and all(not r["healthy"] for r in reviewers)
+        circuit_unhealthy = breaker_state in ("open", "half_open")
+        reachable = bool(base.get("reachable"))
+
+        # "down" requires both LM Studio unreachable AND every tracked
+        # reviewer marked unhealthy — i.e. no path through to the model. A
+        # tripped breaker alone with no reviewer history is "degraded": the
+        # next attempt may succeed once the cooldown expires.
+        if (not reachable) and all_unhealthy:
+            status = "down"
+        elif any_unhealthy or circuit_unhealthy or not reachable:
+            status = "degraded"
+        else:
+            status = "ok"
+
+        recent = monitor.recent(limit=1)
+        last_error = recent[0].message if recent else None
+        last_error_at = recent[0].timestamp if recent else None
+
+        loaded = None
+        for m in base.get("models") or []:
+            if m.get("loaded"):
+                loaded = m.get("id")
+                break
+
+        return JSONResponse({
+            "status": status,
+            "lm_studio_reachable": reachable,
+            "model_loaded": loaded,
+            "in_flight": svc_snap["in_flight"],
+            "queue_depth": svc_snap["queue_depth"],
+            "max_in_flight": svc_snap["max_in_flight"],
+            "saturated": svc_snap["saturated"],
+            "last_error": last_error,
+            "last_error_at": last_error_at,
+            "reviewers": [
+                {
+                    "id": r["id"],
+                    "healthy": r["healthy"],
+                    "failure_streak": r["failure_streak"],
+                    "last_failure_at": r["last_failure_at"],
+                    "last_status": r["last_status"],
+                }
+                for r in reviewers
+            ],
+            "circuit": breaker_snapshot,
+            "trace_id": get_trace_id(),
+            "stage": "round-robin",
+            # Preserved from the legacy probe() shape so the existing desktop
+            # UI keeps rendering models / device tags.
+            "models": base.get("models") or [],
+            "link": base.get("link"),
+            "local_device": base.get("local_device"),
+            "error": base.get("error"),
+        })
+
+    @app.delete("/api/reviewers/{reviewer_id}/health")
+    async def reset_reviewer_health(reviewer_id: str, request: Request) -> JSONResponse:
+        """Manually mark a reviewer healthy again. The dashboard exposes this
+        as a 'Reset' button next to each unhealthy reviewer."""
+        svc: ReviewService = request.app.state.review_service
+        svc.health_registry.reset(reviewer_id)
+        return JSONResponse({"ok": True, "reviewer_id": reviewer_id})
 
     @app.get("/api/models")
     async def get_models() -> JSONResponse:
@@ -415,20 +508,38 @@ def create_app() -> FastAPI:
         n = monitor.clear()
         return JSONResponse({"cleared": n})
 
-    @app.exception_handler(Exception)
-    async def _global_exc(request, exc):  # noqa: ANN001
-        monitor.record(
-            "unhandled",
-            f"{type(exc).__name__}: {exc}",
-            path=str(request.url.path),
-            method=request.method,
-        )
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal server error", "type": type(exc).__name__},
-        )
-
-    # ── Review (multi-reviewer SSE) ────────────────────────────────────────
+    # Stable mapping from HTTP status codes to machine-readable error_codes
+    # and plain-English suggested actions. The dashboard renders error_code as
+    # the badge label and message+suggested_action as the body text.
+    _ERR_CODE_BY_STATUS: dict[int, str] = {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        405: "method_not_allowed",
+        409: "conflict",
+        413: "payload_too_large",
+        415: "unsupported_media_type",
+        422: "validation_error",
+        429: "queue_full",
+        500: "internal_error",
+        502: "upstream_error",
+        503: "lm_studio_unavailable",
+        504: "upstream_timeout",
+    }
+    _SUGGESTED_BY_STATUS: dict[int, str] = {
+        400: "Check the request body matches the documented schema.",
+        401: "Sign in or supply credentials.",
+        403: "You don't have permission for this resource.",
+        404: "Verify the path or resource id.",
+        409: "Resource is in a state that conflicts with this action.",
+        422: "Request body failed validation; check field types and required keys.",
+        429: "Retry after the Retry-After interval.",
+        500: "Try again. If it persists, check /api/errors for details.",
+        502: "Upstream LLM call failed. Check LM Studio is reachable.",
+        503: "LM Studio is unreachable; try again once it's back.",
+        504: "Upstream LLM call timed out. Increase timeout_seconds or pick a faster model.",
+    }
 
     def _structured_error(
         status_code: int,
@@ -448,6 +559,37 @@ def create_app() -> FastAPI:
             },
             headers={"X-Trace-Id": get_trace_id() or ""},
         )
+
+    @app.exception_handler(HTTPException)
+    async def _http_exc(request, exc):  # noqa: ANN001
+        # Keep the 422 default from FastAPI's RequestValidationError too, but
+        # wrap into the structured envelope so the no-coder dashboard renders
+        # uniformly across all error responses.
+        return _structured_error(
+            exc.status_code,
+            error_code=_ERR_CODE_BY_STATUS.get(exc.status_code, "http_error"),
+            message=str(exc.detail),
+            suggested_action=_SUGGESTED_BY_STATUS.get(
+                exc.status_code, "Check the request and retry.",
+            ),
+        )
+
+    @app.exception_handler(Exception)
+    async def _global_exc(request, exc):  # noqa: ANN001
+        monitor.record(
+            "unhandled",
+            f"{type(exc).__name__}: {exc}",
+            path=str(request.url.path),
+            method=request.method,
+        )
+        return _structured_error(
+            500,
+            error_code="internal_error",
+            message=f"{type(exc).__name__}: {exc}",
+            suggested_action=_SUGGESTED_BY_STATUS[500],
+        )
+
+    # ── Review (multi-reviewer SSE) ────────────────────────────────────────
 
     @app.post("/api/review")
     async def review_endpoint(request: Request) -> Any:

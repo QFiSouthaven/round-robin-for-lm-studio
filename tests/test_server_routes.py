@@ -220,10 +220,14 @@ def test_summarize_route_returns_string_detail_on_unexpected_failure(isolated_ap
     # Must be 502 (mapped from the unexpected exception)
     assert r.status_code == 502, f"got {r.status_code}: {r.text}"
     body = r.json()
-    # Critical: detail is a STRING, not an array/object
-    assert isinstance(body["detail"], str), f"detail must be str, got {type(body['detail'])}"
-    assert "LMLinkError" in body["detail"]
-    assert "context-overflow" in body["detail"]
+    # Phase 4: errors flow through the structured envelope. The original
+    # underlying detail string is preserved in `message`.
+    assert isinstance(body["message"], str), f"message must be str, got {type(body['message'])}"
+    assert "LMLinkError" in body["message"]
+    assert "context-overflow" in body["message"]
+    assert body["error_code"] == "upstream_error"
+    assert body["stage"] == "round-robin"
+    assert "trace_id" in body
 
 
 def test_summarize_route_400_on_empty_transcript(isolated_app):
@@ -246,5 +250,7 @@ def test_summarize_route_400_on_empty_transcript(isolated_app):
     r = client.post("/api/charlie/summarize",
                     json={"model": "m-charlie", "session_id": sess_id})
     assert r.status_code == 400
-    assert isinstance(r.json()["detail"], str)
-    assert "Transcript is empty" in r.json()["detail"]
+    body = r.json()
+    assert isinstance(body["message"], str)
+    assert "Transcript is empty" in body["message"]
+    assert body["error_code"] == "bad_request"
