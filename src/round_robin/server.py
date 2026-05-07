@@ -590,6 +590,18 @@ def create_app() -> FastAPI:
         )
 
     # ── Review (multi-reviewer SSE) ────────────────────────────────────────
+    #
+    # This standalone repo owns POST /api/review as a generic SSE
+    # multi-reviewer service: body shape {input, reviewers[1-8], ...},
+    # response is an SSE event stream with idempotency keys, bounded
+    # concurrency, backpressure, and per-reviewer health.
+    #
+    # The umbrella round-robin repo (C:\Users\Falki\APL\round-robin)
+    # serves a *different* code-review feature at POST /api/code-review
+    # (renamed 2026-05-07 from /api/review per audit C-3 in
+    # APL/prompt-enhancer/docs/AUDIT_REPORT_2026-05-04.md). Body shape
+    # there is {layer, purpose, files}; response is non-streaming JSON.
+    # Don't add it here without first deciding which repo is canonical.
 
     @app.post("/api/review")
     async def review_endpoint(request: Request) -> Any:
