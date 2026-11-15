@@ -1,0 +1,5 @@
+{
+  "name": "Round Robin for LM Studio",
+  "description": "Multi-agent conversational round-robin engine tailored for LM Studio with dual-persona parameter tuning, live inference, and full dialogue orchestrator.",
+  "requestFramePermissions": []
+}
