@@ -222,6 +222,13 @@ async function handleRequest(request: Request): Promise<Response> {
 }
 
 // --- Entry point ---
+// The Worker runtime supplies a FetchEvent; the DOM lib types only expose a bare Event.
+type WorkerFetchEvent = {
+  respondWith(response: Promise<Response> | Response): void;
+  request: Request;
+};
+
 addEventListener('fetch', (event) => {
-  event.respondWith(handleRequest(event.request))
-})
+  const fetchEvent = event as unknown as WorkerFetchEvent;
+  fetchEvent.respondWith(handleRequest(fetchEvent.request));
+});

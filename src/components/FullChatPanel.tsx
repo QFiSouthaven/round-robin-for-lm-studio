@@ -7,6 +7,7 @@ import {
   Download, 
   Trash2, 
   Sparkles, 
+  AlertTriangle,
   BrainCircuit, 
   Clock, 
   Layers, 
@@ -52,10 +53,14 @@ export const FullChatPanel: React.FC<FullChatPanelProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const lastCountRef = useRef(0);
 
-  // Auto scroll to latest message
+  // Auto scroll: smooth when a new turn appears, instant while tokens stream in so the
+  // animation queue cannot fall behind the GPU.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const isNewTurn = messages.length !== lastCountRef.current;
+    lastCountRef.current = messages.length;
+    messagesEndRef.current?.scrollIntoView({ behavior: isNewTurn ? 'smooth' : 'auto' });
   }, [messages, currentSpeakerId]);
 
   const handleSend = () => {
@@ -220,6 +225,7 @@ export const FullChatPanel: React.FC<FullChatPanelProps> = ({
               </div>
             )}
             {messages.map((msg) => {
+            const isStreamingMsg = Boolean(msg.streaming);
             const isAgent1 = msg.agentId === 'llm1';
             const isAgent2 = msg.agentId === 'llm2';
             const isUser = msg.agentId === 'user';
@@ -323,7 +329,35 @@ export const FullChatPanel: React.FC<FullChatPanelProps> = ({
                   {/* Message Content */}
                   <div className="text-xs md:text-sm text-slate-200 leading-relaxed whitespace-pre-wrap font-sans">
                     {msg.content}
+                    {isStreamingMsg && (
+                      <span className="inline-block w-1.5 h-4 bg-sky-400 align-middle ml-0.5 animate-pulse" />
+                    )}
                   </div>
+
+                  {/* Streaming status: proves tokens are arriving before any prose exists */}
+                  {isStreamingMsg && (
+                    <div className="mt-1.5 text-[10px] font-mono text-sky-400/80 flex items-center gap-2">
+                      <span>
+                        {msg.content.length > 0
+                          ? `writing… ${msg.content.length} chars`
+                          : msg.thinking
+                          ? `thinking… ${msg.thinking.length} chars (answer appears when the model starts writing)`
+                          : 'waiting for first token…'}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Empty / truncated completion diagnostics */}
+                  {!isStreamingMsg && msg.warning && (
+                    <div className={`mt-2 px-2.5 py-1.5 rounded-lg border text-[11px] leading-relaxed flex items-start gap-2 ${
+                      msg.warning.code === 'TRUNCATED'
+                        ? 'bg-sky-950/40 border-sky-800/50 text-sky-300'
+                        : 'bg-rose-950/40 border-rose-800/50 text-rose-300'
+                    }`}>
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{msg.warning.message}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -331,8 +365,8 @@ export const FullChatPanel: React.FC<FullChatPanelProps> = ({
           </>
         )}
 
-        {/* Live Typing / Thinking Indicator */}
-        {currentSpeakerId && (
+        {/* Live Typing / Thinking Indicator — hidden once the streaming bubble itself is visible */}
+        {currentSpeakerId && !messages.some((m) => m.streaming) && (
           <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-950/40 border border-sky-500/30 animate-pulse">
             <div className="w-9 h-9 rounded-lg overflow-hidden bg-slate-800 border border-slate-700 shrink-0">
               <img

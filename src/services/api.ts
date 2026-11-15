@@ -1,7 +1,9 @@
-import { ExecutionProvider, LMStudioStatus } from '../types';
+import { ExecutionProvider, LMStudioStatus, ReasoningEffort, TurnWarning } from '../types';
+import { normalizeChatCompletion } from './lmResponse';
 
 export const DEFAULT_LMSTUDIO_URL = 'http://localhost:1234/v1';
 
+/** Used only when LM Studio cannot be reached at all — never presented as real output. */
 export const DEFAULT_MODELS = [
   'meta-llama-3.1-8b-instruct',
   'qwen2.5-7b-instruct',
@@ -9,6 +11,32 @@ export const DEFAULT_MODELS = [
   'deepseek-r1-distill-qwen-7b',
   'phi-3-mini-4k-instruct',
 ];
+
+export interface TurnResult {
+  text: string;
+  thinking?: string;
+  modelUsed: string;
+  fromSimulation: boolean;
+  finishReason?: string;
+  reasoningTokens?: number;
+  warning?: TurnWarning;
+  /** Populated when the turn genuinely failed. The UI shows this instead of fake dialogue. */
+  error?: string;
+}
+
+export interface TurnParams {
+  provider: ExecutionProvider;
+  lmStudioUrl: string;
+  model: string;
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  temperature: number;
+  maxTokens: number;
+  systemPrompt: string;
+  agentName: string;
+  reasoningEffort?: ReasoningEffort;
+  /** Called for every token batch so the UI can paint a live turn. */
+  onStream?: (partial: { content: string; thinking: string }) => void;
+}
 
 /**
  * Checks connectivity to LM Studio.
@@ -58,7 +86,8 @@ export async function probeLMStudio(baseUrl: string): Promise<LMStudioStatus> {
         checkedAt: timestamp,
         error: data.error,
         endpoint: cleanUrl,
-        models: (data.models && data.models.length > 0) ? data.models : DEFAULT_MODELS,
+        // Only trust the real model list when LM Studio actually answered.
+        models: data.online && Array.isArray(data.models) && data.models.length > 0 ? data.models : [],
       };
     }
   } catch (err: unknown) {
@@ -68,7 +97,7 @@ export async function probeLMStudio(baseUrl: string): Promise<LMStudioStatus> {
       checkedAt: timestamp,
       error: errorMsg,
       endpoint: cleanUrl,
-      models: DEFAULT_MODELS,
+      models: [],
     };
   }
 
@@ -77,7 +106,7 @@ export async function probeLMStudio(baseUrl: string): Promise<LMStudioStatus> {
     checkedAt: timestamp,
     error: 'Unable to reach LM Studio server.',
     endpoint: cleanUrl,
-    models: DEFAULT_MODELS,
+    models: [],
   };
 }
 
@@ -119,7 +148,7 @@ export async function checkModelLoaded(
 
     if (proxyRes.ok) {
       const data = await proxyRes.json();
-      const models = (data.models && data.models.length > 0) ? data.models : DEFAULT_MODELS;
+      const models = Array.isArray(data.models) ? data.models : [];
       return { loaded: models.includes(targetModel), availableModels: models };
     }
   } catch { /* fall through */ }
@@ -129,133 +158,168 @@ export async function checkModelLoaded(
 }
 
 /**
- * Generates an agent response turn via LM Studio or server fallback.
- * Returns a result object that includes whether the response came from real LM Studio or simulation.
+ * Generates one agent turn.
+ *
+ * Streams by default so tokens appear as they are produced — on a ~20 tok/s local GPU a
+ * full turn takes tens of seconds, and silence during that window is indistinguishable
+ * from a hang. Falls back to the non-streaming route only if SSE itself fails.
  */
-export async function generateTurn(params: {
-  provider: ExecutionProvider;
-  lmStudioUrl: string;
-  model: string;
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-  temperature: number;
-  maxTokens: number;
-  systemPrompt: string;
-  agentName: string;
-}): Promise<{ text: string; thinking?: string; modelUsed: string; fromSimulation: boolean }> {
-  const {
-    provider,
-    lmStudioUrl,
-    model,
-    messages,
-    temperature,
-    maxTokens,
-    systemPrompt,
-    agentName,
-  } = params;
+export async function generateTurn(params: TurnParams): Promise<TurnResult> {
+  try {
+    return await generateTurnViaStream(params);
+  } catch (streamErr) {
+    const reason = streamErr instanceof Error ? streamErr.message : String(streamErr);
 
-  // If user selected direct LM Studio and it's reachable via browser
-  if (provider === 'lmstudio') {
+    // The SSE route was unreachable (dev server restarting, proxy buffering, etc.)
     try {
-      const cleanUrl = lmStudioUrl.replace(/\/+$/, '');
-      const formattedMessages = [
-        ...(systemPrompt ? [{ role: 'system' as const, content: systemPrompt }] : []),
-        ...messages,
-      ];
-
-      const res = await fetch(`${cleanUrl}/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          messages: formattedMessages,
-          temperature,
-          max_tokens: maxTokens,
-          stream: false,
-        }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const rawContent = data?.choices?.[0]?.message?.content || '';
-        return { text: parseThinkingAndContent(rawContent, data?.model || model).text, thinking: parseThinkingAndContent(rawContent, data?.model || model).thinking, modelUsed: data?.model || model, fromSimulation: false };
-      } else {
-        // Return a clear error message instead of silently falling back
-        return { text: `[LM Studio Error (${res.status})]: Model "${model}" may not be loaded in LM Studio. Please load it first or check the endpoint URL.`, thinking: undefined, modelUsed: model, fromSimulation: false };
-      }
-    } catch (err) {
-      // If direct fetch fails (e.g. CORS), fall back to server proxy with a note
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      return generateTurnViaProxy({ ...params, lmStudioUrl }, errorMsg);
+      return await generateTurnNonStreaming(params);
+    } catch {
+      return {
+        text: '',
+        modelUsed: params.model,
+        fromSimulation: false,
+        error: `Could not generate a turn. Streaming failed (${reason}) and the fallback request failed too.`,
+      };
     }
   }
-
-  // Use the backend proxy route
-  return generateTurnViaProxy(params, null);
 }
 
-/**
- * Internal helper: sends request via server proxy with proper error handling.
- */
-async function generateTurnViaProxy(
-  params: {
-    provider: ExecutionProvider;
-    lmStudioUrl: string;
-    model: string;
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-    temperature: number;
-    maxTokens: number;
-    systemPrompt: string;
-    agentName: string;
-  },
-  directFetchError: string | null
-): Promise<{ text: string; thinking?: string; modelUsed: string; fromSimulation: boolean }> {
-  const serverRes = await fetch('/api/round-robin/generate', {
+function requestBody(params: TurnParams) {
+  return JSON.stringify({
+    provider: params.provider,
+    lmStudioUrl: params.lmStudioUrl,
+    model: params.model,
+    messages: params.messages,
+    temperature: params.temperature,
+    maxTokens: params.maxTokens,
+    systemPrompt: params.systemPrompt,
+    agentName: params.agentName,
+    reasoningEffort: params.reasoningEffort ?? 'auto',
+  });
+}
+
+async function generateTurnViaStream(params: TurnParams): Promise<TurnResult> {
+  const res = await fetch('/api/round-robin/generate/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      provider: params.provider,
-      lmStudioUrl: params.lmStudioUrl,
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature,
-      maxTokens: params.maxTokens,
-      systemPrompt: params.systemPrompt,
-      agentName: params.agentName,
-    }),
+    body: requestBody(params),
   });
 
-  if (!serverRes.ok) {
-    const errorData = await serverRes.json().catch(() => ({}));
-    return {
-      text: `[LM Studio Error]: ${errorData.error || `Server returned ${serverRes.status}. Check that LM Studio is running at ${params.lmStudioUrl} and the model "${params.model}" is loaded.`}`,
-      thinking: undefined,
-      modelUsed: params.model,
-      fromSimulation: false,
-    };
+  if (!res.ok || !res.body) {
+    throw new Error(`stream endpoint returned HTTP ${res.status}`);
   }
 
-  const data = await serverRes.json();
-  const parsed = parseThinkingAndContent(data.text || '', data.model || params.model);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let thinking = '';
+  let finalEvent: any = null;
+  let streamError: string | null = null;
 
-  // If the proxy returned simulation text (no LM Studio connection), flag it clearly
-  const isSimulation = data.provider === 'simulation' || data.text?.startsWith('[Offline Simulation');
+  const dispatch = (rawFrame: string) => {
+    for (const line of rawFrame.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      let event: any;
+      try {
+        event = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+
+      if (event.type === 'delta' && typeof event.content === 'string') {
+        content += event.content;
+        params.onStream?.({ content, thinking });
+      } else if (event.type === 'reasoning' && typeof event.content === 'string') {
+        thinking += event.content;
+        params.onStream?.({ content, thinking });
+      } else if (event.type === 'done') {
+        finalEvent = event;
+      } else if (event.type === 'error') {
+        streamError = event.message || 'Unknown streaming error';
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    // SSE frames are separated by a blank line.
+    let separator: number;
+    while ((separator = buffer.indexOf('\n\n')) !== -1) {
+      const frame = buffer.slice(0, separator);
+      buffer = buffer.slice(separator + 2);
+      dispatch(frame);
+    }
+  }
+  if (buffer.trim()) dispatch(buffer);
+
+  if (streamError) {
+    return { text: content, thinking: thinking || undefined, modelUsed: params.model, fromSimulation: false, error: streamError };
+  }
+
+  // Prefer the server's final diagnosis; fall back to whatever we accumulated.
+  const text = typeof finalEvent?.text === 'string' && finalEvent.text ? finalEvent.text : content.trim();
+  const resolvedThinking = (typeof finalEvent?.thinking === 'string' && finalEvent.thinking) || thinking.trim() || undefined;
+
+  // A reasoning-only completion still deserves to be readable rather than blank.
+  const displayText = text || (resolvedThinking ? resolvedThinking : '');
+
   return {
-    text: parsed.text,
-    thinking: parsed.thinking,
-    modelUsed: parsed.modelUsed,
-    fromSimulation: isSimulation,
+    text: displayText,
+    thinking: resolvedThinking,
+    modelUsed: finalEvent?.model || params.model,
+    fromSimulation: finalEvent?.provider === 'simulation',
+    finishReason: finalEvent?.finishReason,
+    reasoningTokens: finalEvent?.reasoningTokens,
+    warning: finalEvent?.warning,
   };
 }
 
-/**
- * Extracts <think>...</think> tags if model is DeepSeek R1 or reasoning model.
- */
-function parseThinkingAndContent(raw: string, modelUsed: string) {
-  const thinkMatch = raw.match(/<think>([\s\S]*?)<\/think>/i);
-  if (thinkMatch) {
-    const thinking = thinkMatch[1].trim();
-    const text = raw.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
-    return { text, thinking, modelUsed };
+async function generateTurnNonStreaming(params: TurnParams): Promise<TurnResult> {
+  const res = await fetch('/api/round-robin/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: requestBody(params),
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    return {
+      text: '',
+      modelUsed: params.model,
+      fromSimulation: false,
+      error: data?.error || `Server returned HTTP ${res.status}.`,
+    };
   }
-  return { text: raw.trim(), modelUsed };
+
+  const turn = normalizeChatCompletion({
+    choices: [
+      {
+        message: { role: 'assistant', content: data.text ?? '', reasoning_content: data.thinking ?? '' },
+        finish_reason: data.finishReason,
+      },
+    ],
+    usage: data.usage,
+  });
+
+  const warning = turn.warning ?? data.warning;
+  const text = turn.text || (turn.thinking ? turn.thinking : '');
+
+  return {
+    text,
+    thinking: turn.thinking,
+    modelUsed: data.model || params.model,
+    fromSimulation: data.provider === 'simulation',
+    finishReason: turn.finishReason,
+    reasoningTokens: turn.reasoningTokens,
+    warning,
+  };
 }

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { 
   Bot, 
   User, 
+  BrainCircuit,
   Sliders, 
   MessageSquareCode, 
   Clock, 
@@ -343,7 +344,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 <input
                   type="range"
                   min="100"
-                  max="1200"
+                  max="2400"
                   step="50"
                   value={agent.maxTokens}
                   onChange={(e) => onUpdateAgent({ maxTokens: Number(e.target.value) })}
@@ -351,8 +352,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 />
                 <div className="flex justify-between text-[10px] font-mono text-slate-500 mt-0.5">
                   <span>100</span>
-                  <span>600</span>
-                  <span>1200 tok</span>
+                  <span>1200</span>
+                  <span>2400 tok</span>
                 </div>
               </div>
 
@@ -394,6 +395,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   <span>0.0 (Strict / Concise)</span>
                   <span>0.7 (Balanced)</span>
                   <span>1.5 (Eager / Creative)</span>
+                </div>
+              </div>
+
+              {/* Thinking budget for reasoning models (Qwen3 / DeepSeek-R1 style) */}
+              <div className="bg-slate-950/50 p-2.5 rounded-lg border border-slate-800">
+                <div className="flex justify-between items-center mb-2">
+                  <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                    <BrainCircuit className="w-3.5 h-3.5 text-amber-400" />
+                    Thinking Budget
+                  </label>
+                  <span className="text-[10px] font-mono text-slate-500">reasoning_effort</span>
+                </div>
+
+                <select
+                  value={agent.reasoningEffort}
+                  onChange={(e) => onUpdateAgent({ reasoningEffort: e.target.value as AgentConfig['reasoningEffort'] })}
+                  className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-xs font-mono text-amber-300 outline-none focus:border-amber-500 cursor-pointer"
+                >
+                  <option value="auto">Model default (auto)</option>
+                  <option value="none">Off — all tokens go to visible answer</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+
+                <div className="text-[10px] text-slate-500 leading-relaxed mt-2">
+                  Reasoning models spend part of the max-token budget on hidden thinking before writing anything.
+                  If a turn comes back empty or cut off, raise <span className="text-slate-400">Response Max Tokens</span> (turns tab) or set this to <span className="text-amber-400/90">Off</span> for fast, direct replies.
                 </div>
               </div>
 

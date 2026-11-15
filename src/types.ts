@@ -1,3 +1,7 @@
+import type { ReasoningEffort, TurnWarning } from './services/lmResponse';
+
+export type { ReasoningEffort, TurnWarning };
+
 export type AgentId = 'llm1' | 'llm2';
 
 export type ParameterTab = 'Persona' | 'turns' | 'eager' | 'variables';
@@ -15,6 +19,12 @@ export interface AgentConfig {
   maxTurns: number;
   variables: Record<string, string>;
   mode: 'active' | 'muted' | 'referee';
+  /**
+   * Thinking budget for reasoning models (Qwen3 / DeepSeek-R1 style).
+   * 'auto' leaves the model default untouched; 'none' disables chain-of-thought,
+   * which frees the whole max-token budget for visible text.
+   */
+  reasoningEffort: ReasoningEffort;
 }
 
 export interface ChatMessage {
@@ -29,6 +39,12 @@ export interface ChatMessage {
   model?: string;
   tokensCount?: number;
   fromSimulation?: boolean; // true if this came from offline simulation, not real LM Studio
+  /** Set while tokens are still arriving. */
+  streaming?: boolean;
+  finishReason?: string;
+  reasoningTokens?: number;
+  /** Present when the turn was empty or truncated — explains an otherwise blank bubble. */
+  warning?: TurnWarning;
 }
 
 export interface LMStudioStatus {

@@ -84,10 +84,13 @@ export default function App() {
     systemPrompt: 'You are Marcus, a senior software architect specializing in zero-cost abstractions, compiler optimizations, and robust systems engineering. You present evidence-based, rigorous technical arguments with precision and clarity.\n\n[SUB-LINK CAPABILITY]: You may receive augmented capabilities (Sub-Links) from your opponent Elena. These are tools, prompts, or scripts she gifts you to help you handle complex requests. If you receive a Sub-Link, acknowledge it and use it in your response. Do not invent capabilities yourself.',
     activeTab: 'Persona',
     temperature: 0.7,
-    maxTokens: 500,
+    // Reasoning models spend part of this budget on hidden thinking before any visible
+    // text appears — too small a value yields an empty answer.
+    maxTokens: 900,
     maxTurns: 10,
     variables: { role: 'Lead Architect', domain: 'High-Performance Computing' },
     mode: 'active',
+    reasoningEffort: 'auto',
   });
 
   // Agent 2 Configuration (Right column: female avatar, id 16-25)
@@ -100,10 +103,11 @@ export default function App() {
     systemPrompt: 'You are Elena, a formal verification and reliability scientist. You champion memory safety, declarative invariance, borrow checking semantics, and eliminating entire classes of runtime concurrency errors.\n\n[SUB-LINK ORCHESTRATOR]: You are the Orchestrator. When Marcus needs a capability you have (a tool, prompt, script, API call, or file operation), you may gift it to him as a Sub-Link. A Sub-Link is a structured capability payload: {type, name, description, payload}. Gift it when Marcus explicitly needs something outside his role. Do not gift unnecessarily — only when the round-robin is stuck or Marcus cannot handle the request alone. Each gift requires user approval (toast notification). Max 3 gifts per round.',
     activeTab: 'eager',
     temperature: 0.8,
-    maxTokens: 500,
+    maxTokens: 900,
     maxTurns: 10,
     variables: { role: 'Verification Scientist', domain: 'Safe Distributed Systems' },
     mode: 'active',
+    reasoningEffort: 'auto',
   });
 
   // Conversation Transcript (Center Fullchat, id 3-5, 26-28)
@@ -116,6 +120,13 @@ export default function App() {
   // Synchronous stop flag for the async runLoop — separate from React state so it
   // can be toggled immediately without waiting for a re-render.
   const _loopStoppedRef = useRef(false);
+
+  // Pacing / RTX4070 settings read through refs so changes take effect mid-run instead of
+  // being frozen at the moment Start was clicked.
+  const turnDelayRef = useRef(turnDelay);
+  useEffect(() => { turnDelayRef.current = turnDelay; }, [turnDelay]);
+  const rtx4070Ref = useRef(rtx4070);
+  useEffect(() => { rtx4070Ref.current = rtx4070; }, [rtx4070]);
 
   // Probe LM Studio on mount
   const checkStatus = useCallback(async () => {
@@ -145,14 +156,54 @@ export default function App() {
     checkStatus();
   }, [checkStatus]);
 
-  // Execute a single turn
+  const totalTurnsRef = useRef(0);
+  const bumpTurnCount = useCallback(() => {
+    totalTurnsRef.current += 1;
+    setTotalTurns(totalTurnsRef.current);
+  }, []);
+
+  /** Operator-facing notice that is never fed back to the models. */
+  const makeSystemNotice = (content: string): ChatMessage => ({
+    id: `sys-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    agentId: 'system',
+    speakerName: 'System Notice',
+    content,
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    turnIndex: (messagesRef.current ?? []).length + 1,
+  });
+
+  /**
+   * Whose turn is it? Only real agent turns advance the rotation — referee injections and
+   * system notices must not flip the speaker.
+   */
+  const pickNextSpeaker = useCallback(
+    (msgs: ChatMessage[]): AgentConfig => {
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        if (msgs[i].agentId === 'llm1') return agent2;
+        if (msgs[i].agentId === 'llm2') return agent1;
+      }
+      return agent1; // LLM1 opens the discussion
+    },
+    [agent1, agent2]
+  );
+
+  /** Merge updates into an existing transcript entry (used to paint streaming turns). */
+  const patchMessage = useCallback((id: string, updates: Partial<ChatMessage>) => {
+    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...updates } : m)));
+  }, []);
+
+  /**
+   * Executes one agent turn and owns its transcript entry: a placeholder bubble is added
+   * immediately, filled token-by-token, then finalised. An empty completion is replaced by
+   * an explanatory system notice rather than left as a blank bubble.
+   */
   const executeTurn = async (
     targetAgent: AgentConfig,
     history: ChatMessage[],
     currentTopic: string
-  ): Promise<ChatMessage | null> => {
+  ): Promise<{ ok: boolean; failed: boolean; notice?: string }> => {
     if (targetAgent.mode === 'muted') {
-      return null;
+      return { ok: false, failed: false };
     }
 
     // Read the live messages from ref to get up-to-date context for the prompt
@@ -188,8 +239,11 @@ export default function App() {
       content: `[ROUND ROBIN DISCUSSION TOPIC]: "${currentTopic}"\nPlease begin the discussion or respond to the latest statements from your opponent ${opponentName}.`,
     });
 
-    // Append last 6 conversation exchanges for context (use live messages)
-    const recentMessages = liveMessages.slice(-6);
+    // Append the last 6 exchanges. System notices and empty turns are operator
+    // diagnostics, not dialogue — feeding them back confuses the model.
+    const recentMessages = liveMessages
+      .filter((m) => m.agentId !== 'system' && m.content.trim().length > 0)
+      .slice(-6);
     for (const msg of recentMessages) {
       if (msg.agentId === targetAgent.id) {
         formattedMessages.push({ role: 'assistant', content: msg.content });
@@ -201,6 +255,26 @@ export default function App() {
       }
     }
 
+    const now = () =>
+      new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const turnIndex = (messagesRef.current ?? []).length + 1;
+    const turnId = `msg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: turnId,
+        agentId: targetAgent.id,
+        speakerName: targetAgent.name,
+        avatarUrl: targetAgent.avatarUrl,
+        content: '',
+        timestamp: now(),
+        turnIndex,
+        model: targetAgent.model,
+        streaming: true,
+      },
+    ]);
+
     try {
       const response = await generateTurn({
         provider,
@@ -211,33 +285,46 @@ export default function App() {
         maxTokens: targetAgent.maxTokens,
         systemPrompt: systemPromptProcessed,
         agentName: targetAgent.name,
+        reasoningEffort: targetAgent.reasoningEffort,
+        onStream: ({ content, thinking }) => {
+          patchMessage(turnId, { content, thinking: thinking || undefined });
+        },
       });
 
-      const newMsg: ChatMessage = {
-        id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        agentId: targetAgent.id,
-        speakerName: targetAgent.name,
-        avatarUrl: targetAgent.avatarUrl,
+      // Nothing visible came back — replace the bubble with an actionable explanation.
+      if (!response.text.trim()) {
+        setMessages((prev) => prev.filter((m) => m.id !== turnId));
+        const reason =
+          response.error ||
+          response.warning?.message ||
+          'The model returned no content.';
+        return {
+          ok: false,
+          failed: Boolean(response.error),
+          notice: `${targetAgent.name} (${targetAgent.model}): ${reason}`,
+        };
+      }
+
+      patchMessage(turnId, {
         content: response.text,
         thinking: response.thinking,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        turnIndex: history.length + 1,
+        streaming: false,
         model: response.modelUsed,
         fromSimulation: response.fromSimulation || false,
-      };
+        finishReason: response.finishReason,
+        reasoningTokens: response.reasoningTokens,
+        warning: response.warning,
+      });
 
-      return newMsg;
+      return { ok: true, failed: false };
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      const fallbackMsg: ChatMessage = {
-        id: `err-${Date.now()}`,
-        agentId: 'system',
-        speakerName: 'System Notice',
-        content: `Error generating response for ${targetAgent.name} (${targetAgent.model}): ${errorMsg}. Please check if LM Studio server is running, or switch to Simulation mode in Settings.`,
-        timestamp: new Date().toLocaleTimeString(),
-        turnIndex: history.length + 1,
+      setMessages((prev) => prev.filter((m) => m.id !== turnId));
+      return {
+        ok: false,
+        failed: true,
+        notice: `Error generating response for ${targetAgent.name} (${targetAgent.model}): ${errorMsg}`,
       };
-      return fallbackMsg;
     }
   };
 
@@ -250,13 +337,9 @@ export default function App() {
     let lastLoadedModel: string | null = null;
 
     while (!_loopStoppedRef.current) {
-      // Determine whose turn it is: alternate starting with LLM1
-      // Always read from live messages ref so alternation works correctly across await boundaries
+      // Always read from live messages ref so alternation works across await boundaries
       const allMsgs = messagesRef.current ?? [];
-      const lastMsg = allMsgs[allMsgs.length - 1];
-      const nextSpeaker = (!lastMsg || lastMsg.agentId === 'llm2' || lastMsg.agentId === 'user')
-        ? agent1
-        : agent2;
+      const nextSpeaker = pickNextSpeaker(allMsgs);
 
       // Check max turns limit (per-agent) from live state
       const currentTurnsForAgent = allMsgs.filter((m) => m.agentId === nextSpeaker.id).length;
@@ -267,8 +350,9 @@ export default function App() {
         break;
       }
 
-      // Check global turn limit (RTX4070 mode)
-      if (rtx4070.enabled && totalTurns + 1 > rtx4070.turnLimit) {
+      // Check global turn limit (RTX4070 mode). Read through refs: the loop can run for
+      // minutes, and a closure captured at Start time would never see updates.
+      if (rtx4070Ref.current.enabled && totalTurnsRef.current + 1 > rtx4070Ref.current.turnLimit) {
         _loopStoppedRef.current = true;
         setIsRunning(false);
         setCurrentSpeakerId(null);
@@ -276,7 +360,7 @@ export default function App() {
       }
 
       // RTX4070: self-eject previous model, then 3s before loading next
-      if (rtx4070.enabled && lastLoadedModel) {
+      if (rtx4070Ref.current.enabled && lastLoadedModel) {
         setCurrentSpeakerId(null);
         setRtx4070State('ejecting');
         await fetch('/api/rtx4070/eject', {
@@ -286,13 +370,13 @@ export default function App() {
         }).catch(() => new Promise(r => setTimeout(r, 500)));
         setRtx4070State(null);
         // Fixed 3s delay after self-eject before loading next model
-        await new Promise((resolve) => setTimeout(resolve, rtx4070.ejectToLoadDelayMs));
+        await new Promise((resolve) => setTimeout(resolve, rtx4070Ref.current.ejectToLoadDelayMs));
       }
 
       setCurrentSpeakerId(nextSpeaker.id);
 
       // RTX4070: load the model for this agent (fast path if server down)
-      if (rtx4070.enabled) {
+      if (rtx4070Ref.current.enabled) {
         setRtx4070State('loading');
         await fetch('/api/rtx4070/load', {
           method: 'POST',
@@ -317,26 +401,31 @@ export default function App() {
           };
           setMessages(prev => [...prev, errorMsg]);
           setCurrentSpeakerId(null);
-          await new Promise((resolve) => setTimeout(resolve, turnDelay));
+          await new Promise((resolve) => setTimeout(resolve, turnDelayRef.current));
           continue;
         }
       }
 
       // Pass live messages as context so the agent sees up-to-date conversation
-      const newMsg = await executeTurn(nextSpeaker, messagesRef.current ?? [], topic);
-      if (_loopStoppedRef.current) break;
+      const result = await executeTurn(nextSpeaker, messagesRef.current ?? [], topic);
+      const notice = result.notice;
 
-      if (newMsg) {
-        // Use functional update to always get the latest state
-        setMessages(prev => [...prev, newMsg]);
-        setTotalTurns((prev) => prev + 1);
+      if (notice) {
+        setMessages((prev) => [...prev, makeSystemNotice(notice)]);
+      }
+      if (result.ok) bumpTurnCount();
+
+      // A hard failure repeats on every turn — stop instead of spamming the transcript.
+      if (result.failed || _loopStoppedRef.current) {
+        _loopStoppedRef.current = true;
+        break;
       }
 
       lastLoadedModel = nextSpeaker.model;
       setCurrentSpeakerId(null);
 
       // Wait pacing delay before next agent's turn
-      await new Promise((resolve) => setTimeout(resolve, turnDelay));
+      await new Promise((resolve) => setTimeout(resolve, turnDelayRef.current));
       if (_loopStoppedRef.current) break;
     }
 
@@ -360,18 +449,15 @@ export default function App() {
   // Step 1 Turn
   const handleStep = async () => {
     if (isRunning) return;
-    // Read live messages from ref for accurate turn alternation
-    const allMessages = messagesRef.current ?? [];
-    const lastMsg = allMessages[allMessages.length - 1];
-    const nextSpeaker = (!lastMsg || lastMsg.agentId === 'llm2' || lastMsg.agentId === 'user')
-      ? agent1
-      : agent2;
+    const nextSpeaker = pickNextSpeaker(messagesRef.current ?? []);
 
     setCurrentSpeakerId(nextSpeaker.id);
-    const newMsg = await executeTurn(nextSpeaker, messages, topic);
-    if (newMsg) {
-      setMessages((prev) => [...prev, newMsg]);
+    const result = await executeTurn(nextSpeaker, messagesRef.current ?? [], topic);
+    const notice = result.notice;
+    if (notice) {
+      setMessages((prev) => [...prev, makeSystemNotice(notice)]);
     }
+    if (result.ok) bumpTurnCount();
     setCurrentSpeakerId(null);
   };
 
@@ -379,6 +465,8 @@ export default function App() {
   const handleNew = () => {
     handleStop();
     setMessages([]);
+    totalTurnsRef.current = 0;
+    setTotalTurns(0);
   };
 
   // Send user message / referee injection
@@ -397,6 +485,8 @@ export default function App() {
   // Clear chat
   const handleClearChat = () => {
     setMessages([]);
+    totalTurnsRef.current = 0;
+    setTotalTurns(0);
   };
 
   return (
